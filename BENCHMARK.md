@@ -84,25 +84,22 @@ Every Mojo solution (10 GA runs, 20 Fast runs, and 20 Residual runs) was loaded 
 3. **Zero Python startup overhead:**
    - Reading `capacitors.db` directly through Mojo's `OwnedDLHandle("libsqlite3.dylib")` avoids initializing CPython or Polars altogether.
 
-## How to Reproduce
+## Pure-Mojo Reproduction (`pixi`)
+
+> **Historical Baseline Note:** The multi-trial Python/Polars GA and `capacitor_mojo.so` tables above are preserved as historical baseline comparisons recorded before the Stage 5 migration to 100% pure Mojo (`Mojo 1.3.0`, `perno-web`, `moqlite-perno`, `moud`). All Python code and the `.so` bridge have since been removed; the sample SQLite database now lives at `data/capacitors.db`.
 
 ```bash
-# 0. Sync dependencies (includes Mojo nightly, Polars, XlsxWriter)
-uv sync
+# 0. Install Mojo 1.3.0 and pure-Mojo dependencies (perno-web, moqlite-perno, moud)
+pixi install
 
-# 1. Build the in-process Mojo Python extension (.so)
-uv run mojo build -I mojo_solver --emit shared-lib -O 3 --Werror \
-  -o mojo_solver/capacitor_mojo.so mojo_solver/capacitor_mojo.mojo
+# 1. Build all native release binaries (-O3 --Werror)
+pixi run build-all
 
-# 2. Build standalone Mojo CLI solvers (optional)
-uv run mojo build -O 3 --Werror -o mojo_solver/solver mojo_solver/solver.mojo
-uv run mojo build -O 3 --Werror -o mojo_solver/residual_solver mojo_solver/residual_solver.mojo
+# 2. Run standalone Mojo CLI solvers against data/capacitors.db
+./build/solver --mode ga --db data/capacitors.db --seed 42
+./build/solver --mode fast --db data/capacitors.db --seed 42
+./build/residual_solver --db data/capacitors.db --bench 1000
 
-# 3. Run Mojo CLI (GA parity, fast local search, and microsecond residual balancer)
-./mojo_solver/solver --mode ga --seed 42
-./mojo_solver/solver --mode fast --seed 42
-./mojo_solver/residual_solver --bench 1000
-
-# 4. Run Python baseline
-uv run python -m capacitor_balance.functional_program
+# 3. Run the pure-Mojo test suite
+pixi run test
 ```

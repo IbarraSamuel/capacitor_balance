@@ -1,18 +1,10 @@
-# Python generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments & caches
-.venv/
-.ruff_cache/
+# Pixi environment & caches
+.pixi/
 __mojocache__/
 .mojo_cache/
 
-# Compiled binaries & shared libraries
+# Compiled binaries & build artifacts
+build/
 *.so
 *.dylib
 *.dll
