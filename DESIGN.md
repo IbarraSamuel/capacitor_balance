@@ -8,9 +8,11 @@ This document traces the design evolution of the Capacitor Balance solver across
    - **`--mode ga`**: faithful genetic-algorithm parity with Python on flat memory + SIMD
    - **`--mode fast`**: greedy LPT initialization + incremental 2-opt local search achieving the exact global optimum (`0.0`)
    - **`residual_solver`**: tightest-window snake/LPT + algebraic max-min residual matching + phase A/B/C reciprocal balancing (`~20–36 µs`)
-4. **In-process Mojo `.so` Python extension & Lightweight SQLite Web App** (`mojo_solver/capacitor_mojo.mojo`, `server/`, `visualizer/index.html`):
-   - Native `.so` shared library loaded directly in Python (zero subprocess overhead)
-   - Multi-tab (max 10) interactive bank & stock editor with strict CSV/XLSX validation and a 50-concurrent-user cap persisted in SQLite
+4. **In-process Mojo `.so` Python extension & Lightweight SQLite Web App** *(historical stage, replaced in Stage 5)*:
+   - Native `.so` shared library loaded directly in Python with a stdlib HTTP server
+5. **100% Pure-Mojo Stack (`perno-web` + `moqlite-perno` + `moud`)** (`server/`, `mojo_solver/`, `tests/`):
+   - Zero Python code, zero CPython bridge, zero subprocess helpers
+   - Multi-shard async HTTP/1.1 & HTTP/2 server (`perno-web`), WAL-mode async SQLite pooling (`moqlite-perno.AsyncPool`), compile-time-verified HTML views (`moud`), and pure-Mojo CSV/ZIP/DEFLATE/OOXML `.xlsx` parsing and generation
 
 All solvers support configurable 3-phase (**A, B, C**) bank dimensions via `--series` (default `6`) and `--parallel` (default `9`), yielding `3 × series × parallel` total capacitors.
 
@@ -20,7 +22,7 @@ All solvers support configurable 3-phase (**A, B, C**) bank dimensions via `--se
 
 This project is a **3-phase series-parallel capacitor bank balancer**. In a high-voltage 3-phase capacitor bank (phases **A, B, and C**), manufacturing tolerances cause individual capacitor units to deviate slightly from their nominal capacitance. To achieve near-zero unbalance across phases **A, B, and C**—and uniform capacitance across the series-connected parallel groups within each phase—units must be selected and arranged so that all three phases exhibit nearly identical equivalent capacitance.
 
-The input database (`src/capacitor_balance/capacitors.db`) contains 324 rows representing measured physical capacitors (321 valid rows with non-`NULL` capacitance values in `[1.010, 1.037]`, and 3 rows with `NULL` capacitance).
+The input database (`data/capacitors.db`, formerly `src/capacitor_balance/capacitors.db`) contains 324 rows representing measured physical capacitors (321 valid rows with non-`NULL` capacitance values in `[1.010, 1.037]`, and 3 rows with `NULL` capacitance).
 
 The goal is to choose an ordered sequence (**genoma**) of **$N = 162$ distinct capacitors** arranged into the 3-phase series-parallel bank topology:
 
@@ -229,16 +231,40 @@ flowchart LR
 
 ---
 
+## 5.5 Stage 5 — 100% Pure-Mojo Stack (`perno-web` + `moqlite-perno` + `moud`)
+
+All Python runtime code (`functional_program.py`, `server/*.py`, `capacitor_mojo.mojo`, `pyproject.toml`, `uv.lock`) has been removed and replaced by a single pure-Mojo `1.3.0` Pixi workspace (`pixi.toml`):
+
+```mermaid
+flowchart LR
+    UI["visualizer/index.html"] --> HTTP["perno-web Multi-Shard HTTP/1.1 & HTTP/2"]
+    HTTP --> MW["BodyLimit | Compression | RequestId | SecurityHeaders | Metrics"]
+    MW --> Parser["server/parser.mojo (RFC 4180 CSV & ZIP/DEFLATE/OOXML XLSX)"]
+    MW --> Views["server/views.mojo (moud 503 Page & Printable Bank Report)"]
+    MW --> DB["server/db.mojo (moqlite-perno AsyncPool WAL SQLite)"]
+    MW --> Solvers["server/solvers.mojo (io_blocking + TimeoutStopGuard)"]
+    Solvers --> Core["mojo_solver/core.mojo (Residual, Fast 2-Opt, SIMD GA)"]
+```
+
+- **Shared `mojo_solver/core.mojo` & `moqlite` CLIs**: `solver.mojo` and `residual_solver.mojo` now import algorithms directly from `mojo_solver.core` (eliminating duplicate solver code) and load `data/capacitors.db` through `moqlite` (`Database.open(..., OpenOptions.read_only_defaults())`) instead of hand-rolled `OwnedDLHandle("libsqlite3...")` FFI. Optional atomic `stop_flag` checks allow cooperative early termination of `run_ga` and `run_fast_solver`.
+- **Async WAL SQLite (`server/db.mojo`)**: `BalancerDB` wraps `moqlite_perno.AsyncPool` (1 serialized writer via `AsyncMutex` + 4 read-only readers via `AsyncSemaphore`, `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout_ms=30000`). Schema tables (`active_sessions`, `bank_tabs`, `tab_capacitors`, `solve_runs`) and wall-clock TTL checks (`io.io_wall_now_ns()`) preserve full parity with the original server while remaining completely non-blocking on Perno reactor threads.
+- **Pure-Mojo CSV & `.xlsx` Engine (`server/parser.mojo`)**: Implements UTF-8 BOM stripping, RFC 4180 CSV reading/writing, ZIP Central Directory parsing (safe with Excel/Sheets data-descriptor archives), raw DEFLATE decompression/compression and CRC-32 validation via `perno_web.spi` (`DeflateDecoder`, `DeflateEncoder`, `crc32`, `DecompressionLimits`), OOXML `xl/sharedStrings.xml` and `xl/worksheets/sheet*.xml` parsing (with entity unescaping and multi-letter column refs), and a minimal 6-part OOXML `.xlsx` template builder. Both Base64 JSON and `multipart/form-data` uploads are supported.
+- **Off-Reactor Solver Execution (`server/solvers.mojo`)**: Dispatches `solve_residual_balance`, `run_fast_solver`, and `run_ga` via `io.io_blocking` with a stack-allocated `TimeoutStopGuard` + `StopCallbackNode` writing an atomic `stop_flag`, keeping the Perno I/O fibers responsive during longer solves.
+- **Compile-Time HTML Views (`server/views.mojo`)**: Uses `moud` for the dynamic HTTP `503` capacity page (reflecting live `active_users / max_users`) and a print-ready, XSS-safe 3-phase engineering & wiring report at `GET /api/tabs/{tab_id}/report`.
+- **Production Web Features (`server/app.mojo` & `server/main.mojo`)**: Composes `BodyLimitLayer`, `CompressionLayer`, `RequestIdLayer`, `SecurityHeadersLayer`, and Prometheus `MetricsLayer` (`/metrics`) using Perno's zero-vtable `|` syntax, mounts auto-generated OpenAPI 3.1 (`/openapi.json`), and uses `perno_web.serve(..., usable_stack_bytes=256 * 1024)` with graceful `SIGINT`/`SIGTERM` shutdown and explicit `pool.close(io)`.
+
+---
+
 ## 6. Summary Comparison
 
-| Dimension | Stage 1: Initial Python | Stage 2: Optimized Python | Stage 3A: Mojo GA | Stage 3B: Mojo Fast | Stage 3C: Mojo Residual |
+| Dimension | Stage 1: Initial Python *(historical)* | Stage 2: Optimized Python *(historical)* | Stage 3A: Mojo GA | Stage 3B: Mojo Fast | Stage 3C: Mojo Residual |
 |---|---|---|---|---|---|
 | **Algorithm** | GA (1000 × 500) | GA (1000 × 500) | GA (1000 × 500) | Greedy LPT + 2-opt & Pool Local Search | Tightest-Window Snake + Algebraic Residual & Phase Reciprocal |
 | **Evaluation Engine** | Eager `pl.DataFrame` per genoma | Single 162k-row `pl.LazyFrame.collect_async()` | Flat `List[Int32]` + SIMD-4 `Float64` | Incremental `group_sums[18]` + SIMD-4 `Float64` | Algebraic $\Delta\text{SSE}$ + $O(\log M)$ binary search (zero `sqrt`) |
 | **Uniqueness Check** | Polars anti-joins | Python `set` on `idx` | $O(1)$ stamp array (`List[Int32]`) | Partitioned `selected[162]` + `unused[159]` | Sorted `chosen[162]` + sorted `unused[159]` |
-| **Database I/O** | Python `sqlite3` + Polars | Python `sqlite3` + Polars | Native `libsqlite3` FFI | Native `libsqlite3` FFI | Native `libsqlite3` FFI |
-| **Mean Wall Time** | ~600 s *(projected)* | **18.43 s** | **0.334 s** *(55.2×)* | **17.7 ms** *(1,043×)* | **14.6 ms** *(1,267×)* |
-| **Mean Solve Time** | ~600 s *(projected)* | ~18.4 s | **0.304 s** *(60.6×)* | **1.46 ms** *(12,666×)* | **36.2 µs** cold / **19.7 µs** warm |
-| **Mean Best Fitness** | `~6–10 × 10⁻⁴` | `6.82 × 10⁻⁴` | `7.30 × 10⁻⁴` | **`0.0`** *(exact)* | **`1.67 × 10⁻¹⁵`** *(exact, 1 ULP)* |
+| **Database I/O** | Python `sqlite3` + Polars | Python `sqlite3` + Polars | `moqlite` (`libsqlite3` cached table) | `moqlite` (`libsqlite3` cached table) | `moqlite` (`libsqlite3` cached table) |
+| **Mean Wall Time** | ~600 s *(projected)* | **18.43 s** | **0.334 s** *(55.2×)* | **10.1–17.7 ms** | **1.97 ms** *(moqlite CLI)* / **14.6 ms** *(historical)* |
+| **Mean Solve Time** | ~600 s *(projected)* | ~18.4 s | **0.304 s** *(60.6×)* | **1.46–8.49 ms** | **36–52 µs** cold / **19.7 µs** warm |
+| **Mean Best Fitness** | `~6–10 × 10⁻⁴` | `6.82 × 10⁻⁴` | `7.30 × 10⁻⁴` | **`0.0`** *(exact)* | **`1.67–5.44 × 10⁻¹⁵`** *(exact, 1 ULP)* |
 
 For full multi-trial statistics and reproduction commands, see [BENCHMARK.md](BENCHMARK.md).

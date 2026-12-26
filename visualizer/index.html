@@ -1177,6 +1177,7 @@
       </div>
       <button id="uploadOpenBtn" class="btn primary">Upload CSV / Excel</button>
       <button id="loadSampleBtn" class="btn" title="Load sample capacitor inventory into stock (bank starts empty)">Load Sample Stock</button>
+      <button id="printReportBtn" class="btn" title="Open printable 3-phase engineering & wiring report">Print Report</button>
       <button id="clearBankBtn" class="btn danger" title="Return all placed capacitors back to stock">Empty Bank</button>
     </div>
 
@@ -2170,6 +2171,12 @@
       upsertTab(res.tab);
       renderAll();
       showToast("Bank emptied — all capacitors returned to Stock");
+    });
+
+    document.getElementById("printReportBtn").addEventListener("click", () => {
+      const tab = currentTab();
+      if (!tab) return;
+      window.open(`/api/tabs/${encodeURIComponent(tab.tab_id)}/report`, "_blank", "noopener");
     });
 
     document.getElementById("loadSampleBtn").addEventListener("click", async () => {

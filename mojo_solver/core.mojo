@@ -5,7 +5,9 @@ Contains no `main()` so it can be imported by both CLI binaries (`solver.mojo`,
 (`capacitor_mojo.mojo` -> `capacitor_mojo.so`).
 """
 
+from std.atomic import Atomic, Ordering
 from std.math import abs, max, sqrt
+from std.memory import MutPointer
 from std.time import perf_counter, perf_counter_ns
 
 comptime NUM_PHASES = 3
@@ -284,6 +286,15 @@ def _fill_random_genoma(
         dst[dst_offset + i] = pool[i]
 
 
+@inline(.always)
+def _is_stop_requested(
+    stop_flag: Optional[MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]]
+) -> Bool:
+    if case .some(flag_ptr) = stop_flag:
+        return flag_ptr[].load[ordering=Ordering.acquire]() != 0
+    return False
+
+
 def run_ga(
     caps: List[Float64],
     config: BankConfig,
@@ -291,6 +302,9 @@ def run_ga(
     iterations: Int,
     seed: UInt64,
     verbose: Bool = False,
+    stop_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
 ) -> SolveResult:
     """Native SIMD Genetic Algorithm solver."""
     var t0 = perf_counter()
@@ -325,8 +339,12 @@ def run_ga(
     var group_sums = List[Float64](length=config.num_groups, fill=0.0)
     var stamp: Int32 = 0
     var caps_span = Span(caps)
+    var iterations_run = 0
 
     for it in range(iterations):
+        if _is_stop_requested(stop_flag):
+            break
+        iterations_run = it + 1
         var pop_span = Span(pop_a)
         for g in range(generation_length):
             var off = g * genoma_len
@@ -429,7 +447,7 @@ def run_ga(
         best_genoma=best_genoma^,
         best_fitness=best_fit,
         solve_seconds=perf_counter() - t0,
-        iterations_run=iterations,
+        iterations_run=iterations_run,
     )
 
 
@@ -510,6 +528,9 @@ def run_fast_solver(
     max_restarts: Int = 64,
     seed: UInt64 = 42,
     verbose: Bool = False,
+    stop_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
 ) -> SolveResult:
     """Greedy LPT + incremental 2-opt inter-group swap & pool replacement."""
     var t0 = perf_counter()
@@ -530,6 +551,8 @@ def run_fast_solver(
     var sweeps_total = 0
 
     for restart in range(max_restarts):
+        if _is_stop_requested(stop_flag):
+            break
         _greedy_balanced_init(
             caps,
             config,
@@ -543,11 +566,15 @@ def run_fast_solver(
 
         var improved = True
         while improved and cur_fit > TARGET_EPS:
+            if _is_stop_requested(stop_flag):
+                break
             improved = False
             sweeps_total += 1
 
             if num_unused > 0:
                 for g in range(num_groups):
+                    if _is_stop_requested(stop_flag):
+                        break
                     var base_g = g * caps_per_group
                     for k in range(caps_per_group):
                         var pos_a = base_g + k
@@ -582,10 +609,12 @@ def run_fast_solver(
                     if cur_fit <= TARGET_EPS:
                         break
 
-            if cur_fit <= TARGET_EPS:
+            if cur_fit <= TARGET_EPS or _is_stop_requested(stop_flag):
                 break
 
             for g1 in range(num_groups - 1):
+                if _is_stop_requested(stop_flag):
+                    break
                 var base1 = g1 * caps_per_group
                 for k1 in range(caps_per_group):
                     var pos_a = base1 + k1
